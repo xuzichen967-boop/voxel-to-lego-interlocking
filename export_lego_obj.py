@@ -14,6 +14,7 @@ PALETTE = (
     (254, 138, 24), (228, 205, 158), (88, 42, 18), (187, 233, 11),
 )
 BRICK_HEIGHT = 1.2
+PLATE_HEIGHT = BRICK_HEIGHT / 3.0
 STUD_HEIGHT = 0.22
 STUD_RADIUS = 0.24
 STUD_SIDES = 16
@@ -57,7 +58,16 @@ def add_stud(vertices, faces, cx, y0, cz) -> None:
 def export(source: Path, output: Path) -> tuple[Path, Path]:
     data = json.loads(source.read_text(encoding="utf-8"))
     bricks = data["bricks"]
-    occupied = {(c["x"], c["y"], c["z"]) for b in bricks for c in b["cells"]}
+    occupied = {
+        (cell["x"], plate_y, cell["z"])
+        for brick in bricks
+        for cell in brick["cells"]
+        for plate_y in range(
+            int(brick.get("plateY", int(brick["y"]) * 3)),
+            int(brick.get("plateY", int(brick["y"]) * 3))
+            + int(brick.get("heightPlates", 3)),
+        )
+    }
     colors = sorted({int(brick["color"]) for brick in bricks})
     mtl = output.with_suffix(".mtl")
 
@@ -80,14 +90,20 @@ def export(source: Path, output: Path) -> tuple[Path, Path]:
     for index, brick in enumerate(bricks, start=1):
         vertices, faces = [], []
         x0, z0 = float(brick["x"]), float(brick["z"])
-        y0 = float(brick["y"]) * BRICK_HEIGHT
+        plate_y = int(brick.get("plateY", int(brick["y"]) * 3))
+        height_plates = int(brick.get("heightPlates", 3))
+        y0 = plate_y * PLATE_HEIGHT
+        piece_height = height_plates * PLATE_HEIGHT
         add_box(
             vertices, faces, x0, y0, z0,
-            x0 + brick["width"], y0 + BRICK_HEIGHT, z0 + brick["depth"],
+            x0 + brick["width"], y0 + piece_height, z0 + brick["depth"],
         )
         for cell in brick["cells"]:
-            if (cell["x"], cell["y"] + 1, cell["z"]) not in occupied:
-                add_stud(vertices, faces, cell["x"] + 0.5, y0 + BRICK_HEIGHT, cell["z"] + 0.5)
+            if (cell["x"], plate_y + height_plates, cell["z"]) not in occupied:
+                add_stud(
+                    vertices, faces, cell["x"] + 0.5,
+                    y0 + piece_height, cell["z"] + 0.5,
+                )
         lines.extend((f"g brick_{index}_{brick['type']}", f"usemtl color_{int(brick['color'])}"))
         lines.extend(f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in vertices)
         lines.extend("f " + " ".join(str(vertex_offset + item) for item in face) for face in faces)

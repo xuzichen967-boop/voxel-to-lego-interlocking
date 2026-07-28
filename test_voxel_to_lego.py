@@ -13,6 +13,7 @@ from voxel_to_lego import (
     analyse_layout,
     export_ldraw,
     load_voxels,
+    repair_side_seams_with_plates,
     repair_voxels,
     select_interlocked_layout,
     tile_voxels,
@@ -24,6 +25,34 @@ def solid(shape: tuple[int, int, int]) -> np.ndarray:
 
 
 class VoxelToLegoTests(unittest.TestCase):
+    def test_side_only_seam_is_repaired_with_three_plate_courses(self) -> None:
+        occupancy = np.zeros((2, 3, 1), dtype=bool)
+        occupancy[0, 0, 0] = True
+        occupancy[0, 1, 0] = True
+        occupancy[1, 1, 0] = True
+        occupancy[1, 2, 0] = True
+        colors = np.zeros_like(occupancy, dtype=np.int32)
+        bricks = [
+            Brick("B1", 0, 0, 0, 1, 1, 0),
+            Brick("B2", 0, 1, 0, 1, 1, 0),
+            Brick("B3", 1, 1, 0, 1, 1, 0),
+            Brick("B4", 1, 2, 0, 1, 1, 0),
+        ]
+        self.assertFalse(analyse_layout(bricks)["digitalFeasibility"]["passed"])
+
+        repaired, info = repair_side_seams_with_plates(
+            bricks, occupancy, colors
+        )
+        self.assertTrue(analyse_layout(repaired)["digitalFeasibility"]["passed"])
+        self.assertEqual(info["splitVoxelLayers"], [1])
+        self.assertTrue(any(brick.height_plates == 1 for brick in repaired))
+        self.assertEqual(
+            {cell for brick in repaired for cell in brick.cells},
+            {tuple(item) for item in np.argwhere(occupancy)},
+        )
+        microcells = [cell for brick in repaired for cell in brick.microcells]
+        self.assertEqual(len(microcells), len(set(microcells)))
+
     def test_exact_coverage_without_overlap(self) -> None:
         occupancy = solid((6, 3, 4))
         colors = np.zeros_like(occupancy, dtype=np.int32)
