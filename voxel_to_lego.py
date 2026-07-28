@@ -6,7 +6,8 @@ ranking layouts and catching obvious failures, but they must be replaced with
 measurements before ``real_world_validated`` can ever become true.
 
 Coordinate convention: x/z are horizontal and y is vertical.  One voxel maps to
-one stud by one stud by one standard-brick height.
+one stud by one stud by one standard-brick height.  A brick-height voxel may be
+locally split into three plate layers when a side-only seam needs interlocking.
 """
 
 from __future__ import annotations
@@ -42,6 +43,22 @@ LDRAW_PARTS = {
     "2x10": "3006.dat",
 }
 
+LDRAW_PLATE_PARTS = {
+    "1x1": "3024.dat",
+    "1x2": "3023.dat",
+    "1x3": "3623.dat",
+    "1x4": "3710.dat",
+    "1x6": "3666.dat",
+    "1x8": "3460.dat",
+    "1x10": "4477.dat",
+    "2x2": "3022.dat",
+    "2x3": "3021.dat",
+    "2x4": "3020.dat",
+    "2x6": "3795.dat",
+    "2x8": "3034.dat",
+    "2x10": "3832.dat",
+}
+
 # LDraw colour codes corresponding to mesh_to_colored_voxels.PALETTE order.
 LDRAW_PALETTE_CODES = (15, 0, 71, 72, 4, 1, 14, 2, 25, 19, 70, 27)
 REFERENCE_RGB = np.asarray(
@@ -63,17 +80,38 @@ class Brick:
     width: int
     depth: int
     color: int
+    plate_offset: int = 0
+    height_plates: int = 3
 
     @property
     def type(self) -> str:
         a, b = sorted((self.width, self.depth))
+        shape = f"{a}x{b}"
+        return f"plate {shape}" if self.height_plates == 1 else shape
+
+    @property
+    def shape_type(self) -> str:
+        a, b = sorted((self.width, self.depth))
         return f"{a}x{b}"
+
+    @property
+    def bottom_plate(self) -> int:
+        return self.y * 3 + self.plate_offset
 
     @property
     def cells(self) -> tuple[tuple[int, int, int], ...]:
         return tuple(
             (x, self.y, z)
             for x in range(self.x, self.x + self.width)
+            for z in range(self.z, self.z + self.depth)
+        )
+
+    @property
+    def microcells(self) -> tuple[tuple[int, int, int], ...]:
+        return tuple(
+            (x, plate_y, z)
+            for x in range(self.x, self.x + self.width)
+            for plate_y in range(self.bottom_plate, self.bottom_plate + self.height_plates)
             for z in range(self.z, self.z + self.depth)
         )
 
@@ -107,7 +145,11 @@ class RepairConfig:
     supports_per_iteration: int = 12
 
 
-def load_voxels(path: Path, vertical_axis: str = "y") -> tuple[np.ndarray, np.ndarray]:
+def load_voxels(
+    path: Path,
+    vertical_axis: str = "y",
+    crop_to_bounds: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     with np.load(path, allow_pickle=False) as data:
         if "occupancy" in data:
             occupancy = np.asarray(data["occupancy"], dtype=bool)
@@ -156,6 +198,13 @@ def load_voxels(path: Path, vertical_axis: str = "y") -> tuple[np.ndarray, np.nd
         shifted[:, : occupancy.shape[1] - min_y, :] = occupancy[:, min_y:, :]
         shifted_colors[:, : colors.shape[1] - min_y, :] = colors[:, min_y:, :]
         occupancy, colors = shifted, shifted_colors
+    if crop_to_bounds:
+        occupied = np.argwhere(occupancy)
+        minimum = occupied.min(axis=0)
+        maximum = occupied.max(axis=0) + 1
+        slices = tuple(slice(int(lo), int(hi)) for lo, hi in zip(minimum, maximum))
+        occupancy = occupancy[slices].copy()
+        colors = colors[slices].copy()
     return occupancy, colors
 
 
@@ -333,9 +382,17 @@ def tile_voxels(
 
 def _renumber_bricks(bricks: list[Brick]) -> list[Brick]:
     return [
-        Brick(f"B{index}", b.x, b.y, b.z, b.width, b.depth, b.color)
+        Brick(
+            f"B{index}", b.x, b.y, b.z, b.width, b.depth, b.color,
+            b.plate_offset, b.height_plates,
+        )
         for index, b in enumerate(
-            sorted(bricks, key=lambda item: (item.y, item.z, item.x, item.depth, item.width)),
+            sorted(
+                bricks,
+                key=lambda item: (
+                    item.bottom_plate, item.z, item.x, item.depth, item.width
+                ),
+            ),
             start=1,
         )
     ]
@@ -652,6 +709,200 @@ def tie_isolated_bricks_to_vertical_anchors(
     }
 
 
+def _stud_components(
+    bricks: list[Brick],
+) -> tuple[dict[str, str], dict[tuple[int, int, int], str]]:
+    """Return stud-connected component ids using plate-height geometry."""
+    parent = {brick.id: brick.id for brick in bricks}
+
+    def find(item: str) -> str:
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    def union(left: str, right: str) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    owner: dict[tuple[int, int, int], str] = {}
+    for brick in bricks:
+        for cell in brick.microcells:
+            if cell in owner:
+                raise ValueError(f"Brick overlap at plate cell {cell}")
+            owner[cell] = brick.id
+    for (x, plate_y, z), upper_id in owner.items():
+        lower_id = owner.get((x, plate_y - 1, z))
+        if lower_id is not None and lower_id != upper_id:
+            union(upper_id, lower_id)
+    return {brick.id: find(brick.id) for brick in bricks}, owner
+
+
+def repair_side_seams_with_plates(
+    bricks: list[Brick],
+    occupancy: np.ndarray,
+    colors: np.ndarray,
+    physics: ProxyPhysics = ProxyPhysics(),
+) -> tuple[list[Brick], dict]:
+    """Locally split side-only seams into three interlocked plate courses.
+
+    The occupied voxel envelope is unchanged.  For each stud-disconnected
+    component boundary, one horizontal 1x2 plate is forced across the boundary.
+    The two other plate courses are tiled independently, so the bridge overlaps
+    both sides vertically instead of acting as an unsupported cosmetic contact.
+    """
+    before = analyse_layout(bricks, physics)
+    if before["digitalFeasibility"]["passed"]:
+        return bricks, {
+            "attempted": False,
+            "reason": "layout_already_connected",
+            "splitVoxelLayers": [],
+            "forcedBridgePlateCount": 0,
+            "remainingDisconnectedBrickCount": 0,
+        }
+
+    component_of, _ = _stud_components(bricks)
+    voxel_owners: dict[tuple[int, int, int], set[str]] = defaultdict(set)
+    for brick in bricks:
+        for cell in brick.cells:
+            voxel_owners[cell].add(brick.id)
+
+    component_roots = sorted(set(component_of.values()))
+    component_parent = {item: item for item in component_roots}
+
+    def find_component(item: str) -> str:
+        while component_parent[item] != item:
+            component_parent[item] = component_parent[component_parent[item]]
+            item = component_parent[item]
+        return item
+
+    def union_components(left: str, right: str) -> None:
+        left_root, right_root = find_component(left), find_component(right)
+        if left_root != right_root:
+            component_parent[right_root] = left_root
+
+    candidates = []
+    occupied_cells = {tuple(map(int, cell)) for cell in np.argwhere(occupancy)}
+    for x, y, z in sorted(occupied_cells, key=lambda cell: (cell[1], cell[2], cell[0])):
+        for dx, dz in ((1, 0), (0, 1)):
+            neighbour = (x + dx, y, z + dz)
+            if neighbour not in occupied_cells:
+                continue
+            left_components = {
+                component_of[item] for item in voxel_owners[(x, y, z)]
+            }
+            right_components = {
+                component_of[item] for item in voxel_owners[neighbour]
+            }
+            for left in sorted(left_components):
+                for right in sorted(right_components):
+                    if left != right:
+                        same_color = int(colors[x, y, z]) == int(colors[neighbour])
+                        candidates.append(
+                            (
+                                0 if same_color else 1,
+                                y,
+                                (x, y, z),
+                                neighbour,
+                                left,
+                                right,
+                            )
+                        )
+
+    # Select a non-overlapping spanning set of component-boundary bridges.
+    forced: dict[int, dict[int, list[tuple[tuple[int, int, int], tuple[int, int, int]]]]] = (
+        defaultdict(lambda: defaultdict(list))
+    )
+    used: dict[tuple[int, int], set[tuple[int, int, int]]] = defaultdict(set)
+    selected = []
+    for _, y, left_cell, right_cell, left_component, right_component in sorted(candidates):
+        if find_component(left_component) == find_component(right_component):
+            continue
+        chosen_offset = None
+        for offset in (1, 0, 2):
+            occupied_at_offset = used[(y, offset)]
+            if left_cell not in occupied_at_offset and right_cell not in occupied_at_offset:
+                chosen_offset = offset
+                break
+        if chosen_offset is None:
+            continue
+        forced[y][chosen_offset].append((left_cell, right_cell))
+        used[(y, chosen_offset)].update((left_cell, right_cell))
+        union_components(left_component, right_component)
+        selected.append(
+            {
+                "voxelLayer": y,
+                "plateOffset": chosen_offset,
+                "cells": [left_cell, right_cell],
+            }
+        )
+
+    split_layers = sorted(forced)
+    if not split_layers:
+        return bricks, {
+            "attempted": True,
+            "reason": "no_legal_side_seam_bridge_found",
+            "splitVoxelLayers": [],
+            "forcedBridgePlateCount": 0,
+            "remainingDisconnectedBrickCount": len(
+                before["digitalFeasibility"]["disconnectedBrickIds"]
+            ),
+        }
+
+    repaired = [brick for brick in bricks if brick.y not in set(split_layers)]
+    for y in split_layers:
+        layer_target = occupancy[:, y, :]
+        for offset in range(3):
+            remaining = layer_target.copy()
+            for left_cell, right_cell in forced[y].get(offset, []):
+                lx, _, lz = left_cell
+                rx, _, rz = right_cell
+                x0, z0 = min(lx, rx), min(lz, rz)
+                width = abs(rx - lx) + 1
+                depth = abs(rz - lz) + 1
+                pair_colors = [int(colors[left_cell]), int(colors[right_cell])]
+                bridge_color = Counter(pair_colors).most_common(1)[0][0]
+                repaired.append(
+                    Brick(
+                        "tmp", x0, y, z0, width, depth, bridge_color,
+                        plate_offset=offset, height_plates=1,
+                    )
+                )
+                remaining[lx, lz] = False
+                remaining[rx, rz] = False
+
+            if np.any(remaining):
+                temporary_occupancy = remaining[:, np.newaxis, :]
+                temporary_colors = colors[:, y : y + 1, :]
+                tiled = tile_voxels(
+                    temporary_occupancy,
+                    temporary_colors,
+                    phase=(y + offset) % 2,
+                    scan_mode=4,
+                )
+                repaired.extend(
+                    Brick(
+                        "tmp", item.x, y, item.z, item.width, item.depth,
+                        item.color, plate_offset=offset, height_plates=1,
+                    )
+                    for item in tiled
+                )
+
+    repaired = _renumber_bricks(repaired)
+    after = analyse_layout(repaired, physics)
+    return repaired, {
+        "attempted": True,
+        "reason": "local_three_course_plate_interlock",
+        "splitVoxelLayers": split_layers,
+        "forcedBridgePlateCount": len(selected),
+        "forcedBridges": selected,
+        "remainingDisconnectedBrickCount": len(
+            after["digitalFeasibility"]["disconnectedBrickIds"]
+        ),
+    }
+
+
 def select_interlocked_layout(
     occupancy: np.ndarray,
     colors: np.ndarray,
@@ -706,6 +957,57 @@ def select_interlocked_layout(
     key, bricks, analysis, phase, scan_mode, color_mismatches, stitch_info = min(
         candidates, key=lambda item: item[0]
     )
+    # Re-tiling one split layer can expose another side-only seam in that same
+    # layer (most often where a small, differently coloured detail meets the
+    # body).  Repeat only while the disconnected count strictly improves.  A
+    # bounded loop prevents oscillation between equally good plate layouts.
+    plate_repair_passes = []
+    for _ in range(8):
+        before_count = len(
+            analyse_layout(bricks, physics)["digitalFeasibility"][
+                "disconnectedBrickIds"
+            ]
+        )
+        if before_count == 0:
+            break
+        repaired, repair_info = repair_side_seams_with_plates(
+            bricks, occupancy, colors, physics
+        )
+        after_count = len(
+            analyse_layout(repaired, physics)["digitalFeasibility"][
+                "disconnectedBrickIds"
+            ]
+        )
+        plate_repair_passes.append(repair_info)
+        if after_count >= before_count:
+            break
+        bricks = repaired
+
+    analysis = analyse_layout(bricks, physics)
+    if plate_repair_passes:
+        plate_repair = {
+            **plate_repair_passes[-1],
+            "passCount": len(plate_repair_passes),
+            "passes": plate_repair_passes,
+            "remainingDisconnectedBrickCount": len(
+                analysis["digitalFeasibility"]["disconnectedBrickIds"]
+            ),
+        }
+    else:
+        plate_repair = {
+            "attempted": False,
+            "reason": "layout_already_connected",
+            "splitVoxelLayers": [],
+            "forcedBridgePlateCount": 0,
+            "remainingDisconnectedBrickCount": 0,
+            "passCount": 0,
+            "passes": [],
+        }
+    color_mismatches = sum(
+        int(colors[x, y, z]) != brick.color
+        for brick in bricks
+        for x, y, z in brick.cells
+    )
     selection = {
         "candidateCount": len(candidates),
         "selectedPhase": phase,
@@ -717,6 +1019,7 @@ def select_interlocked_layout(
         ),
         "colorReassignedVoxelCount": color_mismatches,
         "componentJoining": stitch_info,
+        "localPlateRepair": plate_repair,
         "selectionPriority": [
             "fewest disconnected bricks",
             "fewest color reassignments",
@@ -778,17 +1081,19 @@ def analyse_layout(
 ) -> dict:
     by_id = {brick.id: brick for brick in bricks}
     owner: dict[tuple[int, int, int], str] = {}
+    voxel_cells: set[tuple[int, int, int]] = set()
     for brick in bricks:
-        for cell in brick.cells:
+        voxel_cells.update(brick.cells)
+        for cell in brick.microcells:
             if cell in owner:
-                raise ValueError(f"Brick overlap at {cell}")
+                raise ValueError(f"Brick overlap at plate cell {cell}")
             owner[cell] = brick.id
 
     adjacency: dict[str, set[str]] = defaultdict(set)
     contacts: dict[tuple[str, str], int] = Counter()
     lower_supports: dict[str, set[str]] = defaultdict(set)
-    for (x, y, z), upper_id in owner.items():
-        lower_id = owner.get((x, y - 1, z))
+    for (x, plate_y, z), upper_id in owner.items():
+        lower_id = owner.get((x, plate_y - 1, z))
         if lower_id and lower_id != upper_id:
             edge = tuple(sorted((upper_id, lower_id)))
             contacts[edge] += 1
@@ -796,7 +1101,7 @@ def analyse_layout(
             adjacency[lower_id].add(upper_id)
             lower_supports[upper_id].add(lower_id)
 
-    base_ids = {brick.id for brick in bricks if brick.y == 0}
+    base_ids = {brick.id for brick in bricks if brick.bottom_plate == 0}
     reached = set(base_ids)
     queue = deque(base_ids)
     while queue:
@@ -808,39 +1113,45 @@ def analyse_layout(
 
     disconnected = sorted(set(by_id) - reached)
     requires_subassembly = sorted(
-        brick.id for brick in bricks if brick.y > 0 and not lower_supports[brick.id]
+        brick.id
+        for brick in bricks
+        if brick.bottom_plate > 0 and not lower_supports[brick.id]
     )
 
     # A seam is interlocked when one upper brick engages at least two lower bricks.
     upper_with_multiple_supports = sum(
         1 for brick in bricks if len(lower_supports[brick.id]) >= 2
     )
-    eligible_upper = sum(1 for brick in bricks if brick.y > 0 and lower_supports[brick.id])
+    eligible_upper = sum(
+        1 for brick in bricks
+        if brick.bottom_plate > 0 and lower_supports[brick.id]
+    )
     interlock_ratio = upper_with_multiple_supports / eligible_upper if eligible_upper else 1.0
 
     # Cut-level proxy mechanics.  For each horizontal interface, test the whole
     # upper subassembly against gravity-induced overturning and a horizontal
     # disturbance.  This catches floating sections, narrow necks and cantilevers.
     cells = np.asarray(list(owner), dtype=float)
-    max_y = int(cells[:, 1].max())
+    max_plate_y = int(cells[:, 1].max())
     cuts: list[dict] = []
     worst_utilization = 0.0
-    for cut_y in range(1, max_y + 1):
-        upper = cells[cells[:, 1] >= cut_y]
+    for cut_plate_y in range(1, max_plate_y + 1):
+        upper = cells[cells[:, 1] >= cut_plate_y]
         if not len(upper):
             continue
         interface = np.asarray(
             [
                 (x + 0.5, z + 0.5)
-                for x, y, z in owner
-                if y == cut_y and (x, y - 1, z) in owner
+                for x, plate_y, z in owner
+                if plate_y == cut_plate_y and (x, plate_y - 1, z) in owner
             ],
             dtype=float,
         )
         if not len(interface):
             utilization = float("inf")
             cut = {
-                "y": cut_y,
+                "plateLevel": cut_plate_y,
+                "brickHeight": round(cut_plate_y / 3.0, 5),
                 "engagedStuds": 0,
                 "utilization": None,
                 "status": "disconnected_interface",
@@ -859,8 +1170,10 @@ def analyse_layout(
             )
             support_hull = _convex_hull(corners)
             outside_distance = _distance_outside_polygon(center_of_mass, support_hull)
-            load = len(upper) * physics.gravity_load_per_voxel
-            average_height = float(np.mean(upper[:, 1] + 0.5) - cut_y)
+            load = len(upper) / 3.0 * physics.gravity_load_per_voxel
+            average_height = float(
+                (np.mean(upper[:, 1] + 0.5) - cut_plate_y) / 3.0
+            )
             gravity_moment = load * outside_distance
             disturbance_moment = load * physics.horizontal_disturbance_ratio * average_height
             moment_demand = gravity_moment + disturbance_moment
@@ -872,9 +1185,10 @@ def analyse_layout(
                 shear_demand / max(shear_capacity, 1e-12),
             )
             cut = {
-                "y": cut_y,
+                "plateLevel": cut_plate_y,
+                "brickHeight": round(cut_plate_y / 3.0, 5),
                 "engagedStuds": int(len(interface)),
-                "upperVoxelCount": int(len(upper)),
+                "upperVoxelEquivalent": round(len(upper) / 3.0, 5),
                 "centerOutsideSupportStuds": round(outside_distance, 5),
                 "averageLoadHeightBricks": round(average_height, 5),
                 "utilization": round(float(utilization), 5),
@@ -883,7 +1197,9 @@ def analyse_layout(
         cuts.append(cut)
         worst_utilization = max(worst_utilization, utilization)
 
-    failed_cuts = [cut["y"] for cut in cuts if cut["status"] != "pass"]
+    failed_cuts = [
+        cut["plateLevel"] for cut in cuts if cut["status"] != "pass"
+    ]
     # Final LEGO connectivity is bidirectional.  A brick without a lower
     # neighbour may legally hang from an upper brick; it only means a strict
     # layer-by-layer order is insufficient and a subassembly is required.
@@ -1166,6 +1482,9 @@ def repair_voxels(
 def _brick_json(brick: Brick) -> dict:
     result = asdict(brick)
     result["type"] = brick.type
+    result["pieceKind"] = "plate" if brick.height_plates == 1 else "brick"
+    result["plateY"] = brick.bottom_plate
+    result["heightPlates"] = brick.height_plates
     result["cells"] = [dict(x=x, y=y, z=z) for x, y, z in brick.cells]
     return result
 
@@ -1179,7 +1498,7 @@ def _ldraw_color(value: int) -> int:
 
 
 def export_ldraw(bricks: list[Brick], path: Path) -> None:
-    """Write standard rectangular bricks to an LDraw model file."""
+    """Write standard rectangular bricks and plates to an LDraw model file."""
     lines = [
         "0 Voxel-to-LEGO interlocked model",
         "0 Name: " + path.name,
@@ -1187,8 +1506,9 @@ def export_ldraw(bricks: list[Brick], path: Path) -> None:
         "0 !LDRAW_ORG Model",
         "0 // Digital proxy result; not real-world physically certified.",
     ]
-    for brick in sorted(bricks, key=lambda item: (item.y, item.z, item.x)):
-        part = LDRAW_PARTS.get(brick.type)
+    for brick in sorted(bricks, key=lambda item: (item.bottom_plate, item.z, item.x)):
+        part_catalogue = LDRAW_PLATE_PARTS if brick.height_plates == 1 else LDRAW_PARTS
+        part = part_catalogue.get(brick.shape_type)
         if part is None:
             continue
         short, long = sorted((brick.width, brick.depth))
@@ -1199,7 +1519,7 @@ def export_ldraw(bricks: list[Brick], path: Path) -> None:
         else:
             matrix = "0 0 1 0 1 0 -1 0 0"
         x = (brick.x + brick.width / 2.0) * 20
-        y = -(brick.y + 1) * 24
+        y = -(brick.bottom_plate + brick.height_plates) * 8
         z = (brick.z + brick.depth / 2.0) * 20
         lines.append(
             f"1 {_ldraw_color(brick.color)} {x:g} {y:g} {z:g} {matrix} {part}"
@@ -1212,8 +1532,13 @@ def convert(
     output_path: Path,
     vertical_axis: str = "y",
     optimize_interlock: bool = True,
+    crop_to_bounds: bool = False,
 ) -> dict:
-    occupancy, colors = load_voxels(input_path, vertical_axis=vertical_axis)
+    occupancy, colors = load_voxels(
+        input_path,
+        vertical_axis=vertical_axis,
+        crop_to_bounds=crop_to_bounds,
+    )
     original_bricks = tile_voxels(occupancy, colors)
     original_analysis = analyse_layout(original_bricks)
     if optimize_interlock:
@@ -1228,17 +1553,28 @@ def convert(
         "input": str(input_path.resolve()),
         "mapping": {
             "horizontalVoxel": "1 stud",
-            "verticalVoxel": "1 standard brick height",
+            "verticalVoxel": "1 standard brick height (locally 3 plates)",
             "sourceVerticalAxis": vertical_axis,
             "internalVerticalAxis": "y",
             "lowestOccupiedLayerShiftedToBase": True,
+            "emptyBoundsCropped": crop_to_bounds,
         },
         "summary": {
             "inputVoxelCount": int(occupancy.sum()),
-            "originalVoxelCount": int(sum(len(brick.cells) for brick in original_bricks)),
+            "originalVoxelCount": int(
+                len({cell for brick in original_bricks for cell in brick.cells})
+            ),
             "brickCount": len(bricks),
             "compressionRatio": round(float(occupancy.sum()) / len(bricks), 5),
             "brickTypes": dict(sorted(Counter(brick.type for brick in bricks).items())),
+            "pieceKinds": dict(
+                sorted(
+                    Counter(
+                        "plate" if brick.height_plates == 1 else "brick"
+                        for brick in bricks
+                    ).items()
+                )
+            ),
         },
         "bricks": [_brick_json(brick) for brick in bricks],
         "originalAnalysis": original_analysis,
@@ -1247,8 +1583,12 @@ def convert(
         "geometryPreservation": {
             "addedVoxelCount": 0,
             "removedVoxelCount": 0,
-            "exactInputCoverage": True,
+            "exactInputCoverage": (
+                {cell for brick in bricks for cell in brick.cells}
+                == {tuple(map(int, cell)) for cell in np.argwhere(occupancy)}
+            ),
             "supportColumnsAdded": False,
+            "plateSubdivisionChangesEnvelope": False,
         },
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1270,6 +1610,11 @@ def main() -> None:
         help="Vertical axis in the source NPZ (default: y)",
     )
     parser.add_argument(
+        "--crop-to-bounds",
+        action="store_true",
+        help="Remove empty array borders before layout search",
+    )
+    parser.add_argument(
         "--no-layout-search",
         action="store_true",
         help="Disable the eight-candidate interlocking layout search",
@@ -1281,6 +1626,7 @@ def main() -> None:
         output,
         vertical_axis=args.vertical_axis,
         optimize_interlock=not args.no_layout_search,
+        crop_to_bounds=args.crop_to_bounds,
     )
     print(json.dumps({"output": str(output), **result["summary"], "analysis": result["analysis"]}, ensure_ascii=False, indent=2))
 
